@@ -1,126 +1,181 @@
-# Roadmap — Exécuter des programmes DOS
+# Roadmap BOS — vers un mini-OS type DOS
 
-## Prérequis avant d'exécuter un programme DOS
+> Cette roadmap remplace/clarifie la version précédente. Elle est alignée avec l'état réel du dépôt : **kernel 32-bit en mode protégé**, image floppy 1.44 Mo (`bos.img`), shell interne déjà présent.
 
-### 1. Interruptions (IDT) — *étape bloquante*
+## Principes
 
-Les programmes DOS communiquent avec l'OS via `INT 21h`. Sans table d'interruptions (IDT), tout appel système crashe le CPU.
-
-```c
-void idt_init();                   // charge l'IDT
-void isr_install(int n, handler);  // enregistre un handler
-void int21h_handler();             // point d'entrée DOS API
-```
-
-### 2. Gestion mémoire de base
-
-Pour charger un programme, il faut savoir où en RAM il peut aller.
-
-```c
-void *kmalloc(size_t size);  // allocateur simple (bump allocator suffit)
-void  kfree(void *ptr);
-```
-
-### 3. Driver disque — filesystem FAT12
-
-Aujourd'hui le bootloader lit des **secteurs bruts**. Pour lire `prog.com`, il faut un filesystem.
-
-- **FAT12** — format natif des disquettes MS-DOS, le plus simple à implémenter (~300 lignes)
-- Permet `fopen`, `fread` sur l'image disque
-
-### 4. Chargeur de programmes `.COM`
-
-Un `.COM` est un binaire plat chargé à l'offset `0x100` dans un segment — c'est le format le plus simple qui existe.
-
-```
-PSP (256 octets à 0x000)   ← Program Segment Prefix (métadonnées DOS)
-Code/Data (à partir 0x100) ← le programme lui-même
-```
-
-### 5. Sous-ensemble de l'API INT 21h
-
-Les programmes DOS ne font que ça pour parler au système :
-
-| Fonction | Rôle |
-|---|---|
-| `AH=09h` | Afficher une chaîne |
-| `AH=01h` | Lire un caractère clavier |
-| `AH=4Ch` | Quitter le programme |
-| `AH=3Dh/3Eh` | Ouvrir/fermer un fichier |
+- **Incrémental et testable** : chaque jalon doit booter sous QEMU.
+- **Dépendances explicites** : pas de multitâche avant timer/IDT/mémoire, pas de FS avant driver disque.
+- **Réaliste pour BOS** : viser une API *style DOS* en 32-bit protégé, pas la compatibilité binaire DOS 16-bit.
+- **Simplicité d'abord** : bump/bitmap avant buddy, FAT12 avant FAT32, binaire plat 32-bit avant ELF.
 
 ---
 
-## Le vrai obstacle : mode réel vs mode protégé
+## État actuel (déjà fait)
 
-Les programmes DOS sont **16-bit / mode réel**. Le kernel BOS est en **32-bit / mode protégé**. Trois options :
-
-| Option | Complexité | Description |
-|---|---|---|
-| **Ne pas switcher** | Faible | Supporter uniquement des programmes 32-bit "maison" (pas de vrais .COM DOS) |
-| **Virtual 8086 mode** | Élevée | Le CPU exécute du code 16-bit dans une sandbox protégée — c'est ce que faisaient Windows 3.x et DOSEMU |
-| **Rester en mode réel** | Moyenne | Réécrire le kernel en 16-bit — simplifie tout mais bloque à 640 KB de RAM |
+- [x] Boot MBR 512 octets (`boot/boot.asm`) avec signature `0xAA55`.
+- [x] Chargement du kernel depuis le disque (INT 13h, mode réel).
+- [x] Mise en place d'une GDT minimale + passage en mode protégé 32-bit.
+- [x] Entrée kernel 32-bit (`kernel/entry.asm`) → `kmain()`.
+- [x] Drivers basiques : VGA texte 80x25, clavier PS/2 en polling.
+- [x] Shell interactif + commandes internes (`help`, `ver`, `cls`, `echo`, `color`, `mem`, `dir`, `type`, `date`, `time`, `pause`, `gui`, `reboot`, `halt`).
+- [x] Image disque bootable `bos.img` (2880 secteurs, 1.44 Mo).
 
 ---
 
-## Ordre d'implémentation recommandé
+## Phase 1 — CPU & interruptions (priorité haute)
 
-Chaque étape est indépendante et testable dans QEMU :
+**Objectif** : rendre le système stable et observable (exceptions + IRQ).
+
+- [ ] Revoir/figer la GDT (code/data kernel, TSS plus tard).
+- [ ] Implémenter l'IDT (`kernel/idt.c/h`, stubs ASM ISR/IRQ).
+- [ ] Gérer les exceptions CPU (0..31) avec affichage d'état (panic lisible).
+- [ ] Remapper le PIC (8259) pour éviter les conflits d'IRQ.
+- [ ] Brancher le PIT (IRQ0) pour un tick horloge.
+- [ ] Passer le clavier en IRQ1 (garder le polling en fallback/debug).
+
+**Critère de done** : une division par zéro affiche une panic propre ; le timer incrémente un compteur ; une touche déclenche l'IRQ clavier.
+
+**Fichiers pressentis** : `kernel/idt.c`, `kernel/idt.h`, `kernel/isr.asm`, `kernel/pic.c`, `kernel/pit.c`.
+
+---
+
+## Phase 2 — Mémoire A (fondations)
+
+**Objectif** : pouvoir allouer des buffers/kernel objects.
+
+- [ ] Définir la carte mémoire (zones kernel/réservées/libres).
+- [ ] Allocateur physique de frames (bitmap simple).
+- [ ] Heap kernel : `kmalloc`/`kfree` minimal (bump puis free-list simple).
+- [ ] Fonctions utilitaires (`kmemcpy`, `kmemcmp`, etc.) si besoin.
+
+**Critère de done** : le kernel peut allouer/libérer des blocs sans corrompre l'état.
+
+**Fichiers pressentis** : `kernel/pmm.c`, `kernel/pmm.h`, `kernel/heap.c`, `kernel/heap.h`.
+
+---
+
+## Phase 3 — Stockage & système de fichiers
+
+**Objectif** : lire des fichiers depuis l'image disque en mode protégé.
+
+- [ ] Driver bloc ATA PIO (lecture secteurs) — nécessaire car BIOS INT 13h non utilisable en protected mode.
+- [ ] FAT12 en lecture (BPB, FAT, répertoire racine, fichiers) — **format naturel pour une image 1.44 Mo**.
+- [ ] Couche d'API minimale : `fs_open`, `fs_read`, `fs_close`, `fs_list`.
+- [ ] Brancher `dir` / `type` sur le vrai FS.
+
+**Pourquoi FAT12 avant FAT32 ?** `bos.img` fait 1.44 Mo (floppy). FAT12 est plus simple et correspond au média. FAT32 pourra venir plus tard avec une image plus grande et une abstraction FS.
+
+**Critère de done** : `dir` liste le contenu réel de l'image ; `type README.TXT` affiche un fichier.
+
+**Fichiers pressentis** : `drivers/ata.c`, `drivers/ata.h`, `fs/fat12.c`, `fs/fat12.h`, `fs/vfs.c` (optionnel).
+
+---
+
+## Phase 4 — Appels système style INT 21h
+
+**Objectif** : une interface noyau stable pour le shell et les programmes.
+
+- [ ] Définir l'ABI BOS (registres, codes d'erreur, conventions de chaînes/buffers).
+- [ ] Dispatcher `INT 21h` (ou équivalent) côté kernel.
+- [ ] Implémenter un sous-ensemble initial :
+  - `AH=01h` lire un caractère
+  - `AH=02h` écrire un caractère
+  - `AH=09h` afficher une chaîne
+  - `AH=3Dh/3Fh/3Eh` ouvrir/lire/fermer fichier
+  - `AH=4Ch` terminer un programme (retour shell)
+
+**Note** : c'est une API **inspirée de MS-DOS**, pas une compatibilité binaire DOS. Les programmes DOS réels (16-bit real mode) ne sont pas la cible.
+
+**Critère de done** : une commande/programme utilisateur appelle les services via l'interruption.
+
+**Fichiers pressentis** : `kernel/syscall.c`, `kernel/syscall.h`, handler dans `isr.asm`.
+
+---
+
+## Phase 5 — Chargement d'exécutables externes
+
+**Objectif** : exécuter un programme chargé depuis le FS.
+
+- [ ] Définir un format simple **binaire plat 32-bit** (ex. `.BIN`, point d'entrée fixe, convention de retour).
+- [ ] Créer un loader (lit le fichier, copie en mémoire, prépare la pile/registre, saute).
+- [ ] Gérer le retour au shell (`exit`).
+- [ ] (Optionnel plus tard) ELF32 minimal.
+
+**Décision importante** : ne pas viser les `.COM` DOS 16-bit tant que le noyau reste en 32-bit protégé (incompatibilité de mode CPU). Une émulation v8086 est possible mais coûteuse.
+
+**Critère de done** : `run hello.bin` charge et exécute un programme depuis l'image disque.
+
+**Fichiers pressentis** : `kernel/loader.c`, `kernel/loader.h`, `user/` (programmes exemples).
+
+---
+
+## Phase 6 — Mémoire B (pagination / mémoire virtuelle)
+
+**Objectif** : isolation et bases solides pour le multitâche.
+
+- [ ] Activer la pagination (identity mapping du kernel au départ).
+- [ ] Gérer les page faults proprement (handler IDT).
+- [ ] Séparer espaces kernel/utilisateur (préparation ring 3).
+- [ ] TSS pour la future bascule ring 3.
+
+**Critère de done** : le kernel tourne avec pagination active ; un page fault donne un diagnostic clair.
+
+**Fichiers pressentis** : `kernel/paging.c`, `kernel/paging.h`, `kernel/tss.c`.
+
+---
+
+## Phase 7 — Multitâche basique
+
+**Objectif** : plusieurs tâches kernel coopératives/préemptives simples.
+
+- [ ] Structure PCB (PID, état, registres, pile, pointeur page directory).
+- [ ] Ordonnanceur round-robin piloté par le PIT.
+- [ ] Commutation de contexte (ASM).
+- [ ] États : ready / running / blocked / terminated.
+- [ ] Syscalls/process: `yield`, `exit`, `sleep` (optionnel).
+
+**Modèle initial** : tâches kernel ring 0. Le passage en ring 3 viendra après pagination + TSS + syscalls robustes.
+
+**Critère de done** : deux tâches alternent (ex. compteur + shell) sans corruption de pile.
+
+**Fichiers pressentis** : `kernel/task.c`, `kernel/task.h`, `kernel/switch.asm`.
+
+---
+
+## Phase 8 — Shell & qualité (continu)
+
+- [ ] Compléter `date/time` (RTC).
+- [ ] Compléter `mem` (stats PMM/heap réelles).
+- [ ] `dir/type` basés sur le FS réel.
+- [ ] Commandes process (`ps`, `kill`) quand le multitâche existe.
+- [ ] Meilleurs messages d'erreur, historique, auto-complétion (optionnel).
+- [ ] Scripts de debug QEMU/GDB (`-s -S`, symboles).
+
+---
+
+## Backlog / plus tard
+
+- FAT16/FAT32 (avec image disque plus grande).
+- ELF32 loader.
+- Ring 3 + isolation userland.
+- Driver clavier plus complet (layouts, modifieurs).
+- VFS, pipes, redirections.
+- Mode v8086 (seulement si objectif de compatibilité DOS 16-bit).
+- Réseau, PCI, USB, AHCI (hors scope court terme).
+
+---
+
+## Jalons recommandés (ordre d'implémentation)
 
 ```
-IDT + IRQ  →  kmalloc  →  FAT12  →  .COM loader  →  INT 21h minimal
+IDT + ISR + PIC + PIT
+        -> PMM + kmalloc
+        -> ATA PIO + FAT12
+        -> INT 21h minimal
+        -> loader binaire 32-bit
+        -> pagination
+        -> multitâche round-robin
 ```
 
-### Étape 1 — IDT
-
-Fichiers à créer : `kernel/idt.c`, `kernel/idt.h`, `kernel/isr.asm`
-
-```c
-struct idt_entry {
-    uint16_t base_low;
-    uint16_t selector;
-    uint8_t  zero;
-    uint8_t  flags;
-    uint16_t base_high;
-} __attribute__((packed));
-```
-
-### Étape 2 — kmalloc (bump allocator)
-
-```c
-static uint8_t *heap_ptr = (uint8_t *)0x200000; // après le kernel
-
-void *kmalloc(size_t size) {
-    void *p = heap_ptr;
-    heap_ptr += size;
-    return p;
-}
-```
-
-### Étape 3 — FAT12
-
-Fichiers à créer : `drivers/fat12.c`, `drivers/fat12.h`
-
-Lit la FAT depuis le secteur 1 de l'image disque, parcourt les entrées de répertoire, charge les clusters d'un fichier en mémoire.
-
-### Étape 4 — Chargeur .COM
-
-```c
-void load_com(const char *filename) {
-    uint8_t *psp = kmalloc(256 + 65536);
-    kmemset(psp, 0, 256);            // PSP vide
-    fat12_read(filename, psp + 256); // charge le code à offset 0x100
-    void (*entry)(void) = (void (*)(void))(psp + 256);
-    entry();
-}
-```
-
-### Étape 5 — INT 21h
-
-```c
-void int21h_handler(struct registers *r) {
-    switch (r->ah) {
-        case 0x09: kputs((char *)(r->edx)); break; // print string
-        case 0x4C: /* retour au shell */      break; // exit
-    }
-}
-```
+Cet ordre minimise les blocages : on obtient tôt un kernel déboggable, puis du stockage, puis des programmes, puis l'isolation/multitâche.

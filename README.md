@@ -2,6 +2,9 @@
 
 Mini OS en C et assembleur, inspiré de MS-DOS, bootable sur QEMU.
 
+> **État actuel (déc. 2026)** : boot MBR → mode protégé 32-bit → kernel C → shell interactif.  
+> Pas encore d'IDT, de gestion mémoire dynamique, de driver disque en mode protégé, ni de multitâche.
+
 ---
 
 ## Prérequis & Installation
@@ -34,7 +37,7 @@ qemu-system-x86_64 -drive format=raw,file=bos.img
 docker compose run --rm clean
 ```
 
-**6.** VirtualBox : La commande pour transformer le `.img` en `.vdi`
+**6.** VirtualBox : convertir le `.img` en `.vdi`
 ```bash
 & 'C:\Program Files\Oracle\VirtualBox\VBoxManage.exe' convertfromraw bos.img bos.vdi --format VDI
 ```
@@ -127,36 +130,75 @@ make run
 
 ## Commandes du shell BOS
 
-| Commande          | Description                        |
-|-------------------|------------------------------------|
-| `help`            | Liste des commandes                |
-| `ver`             | Version du système                 |
-| `clear`           | Efface l'écran                     |
-| `echo <texte>`    | Affiche un texte                   |
-| `color <fg> <bg>` | Change la couleur (0-15)           |
-| `mem`             | Infos mémoire                      |
-| `reboot`          | Redémarre le système               |
-| `halt`            | Arrêt complet                      |
+| Commande | Description |
+|---|---|
+| `help` | Liste des commandes disponibles |
+| `ver` | Version du système |
+| `cls` | Efface l'écran |
+| `echo <texte>` | Affiche un texte |
+| `color <fg> <bg>` | Change la couleur (0-15) |
+| `mem` | Infos mémoire (affichage basique) |
+| `dir` | Liste le répertoire (placeholder tant que le FS n'est pas implémenté) |
+| `type <nom>` | Affiche un fichier (placeholder) |
+| `date` | Affiche la date (placeholder) |
+| `time` | Affiche l'heure (placeholder) |
+| `pause` | Attend une touche |
+| `gui` | Mode/démo graphique (expérimental) |
+| `reboot` | Redémarre le système |
+| `halt` | Arrêt complet |
+
+> Remarque : `dir/type/date/time` sont des stubs en attendant le driver disque + le système de fichiers.
 
 ---
 
-## Architecture
+## Architecture actuelle
 
 ```
-boot/boot.asm      → MBR 512 octets, passe en mode protégé 32-bit
-kernel/kernel.c    → Point d'entrée kmain(), utilitaires string
-kernel/shell.c     → Shell interactif avec dispatch de commandes
-drivers/vga.c      → Texte VGA 80x25, scroll, couleurs, curseur
-drivers/keyboard.c → Clavier PS/2 via polling port 0x60
-linker.ld          → Kernel chargé à l'adresse physique 0x10000
+boot/boot.asm       → MBR 512 octets : charge le kernel (secteurs 2..64), GDT, passage en mode protégé 32-bit
+kernel/entry.asm    → Point d'entrée 32-bit, appelle kmain()
+kernel/kernel.c     → kmain(), utilitaires string/mémoire (sans libc)
+shell/shell.c       → Shell interactif, découpe des arguments, dispatch des commandes
+commands/*.c        → Commandes internes du shell
+drivers/vga.c       → Texte VGA 80x25, scroll, couleurs, curseur
+drivers/keyboard.c  → Clavier PS/2 (polling port 0x60)
+linker.ld           → Kernel lié/chargé à l'adresse physique 0x10000
+Makefile            → Construit boot.bin + kernel.bin → bos.img (image floppy 1.44 Mo)
 ```
+
+### Limites connues (intentionnelles à ce stade)
+- Pas d'**IDT** : pas d'exceptions/IRQ gérées proprement (pas de PIT, clavier en polling).
+- Pas d'**allocateur mémoire** (`kmalloc`) ni de **pagination**.
+- Pas de **driver disque** en mode protégé (le boot utilise le BIOS INT 13h en mode réel uniquement).
+- Pas de **système de fichiers** ni de chargement d'exécutables.
+- Pas de **multitâche** / appels système.
+
+---
+
+## Feuille de route
+
+La feuille de route détaillée est dans [`doc/roadmap-dos.md`](doc/roadmap-dos.md).  
+Vue d'architecture : [`doc/ARCHITECTURE_OVERVIEW.md`](doc/ARCHITECTURE_OVERVIEW.md).
+
+Résumé des phases :
+
+1. **CPU & interruptions** : GDT stabilisée, IDT, ISR/exceptions, PIC, PIT, clavier IRQ.
+2. **Mémoire (A)** : allocateur physique (bitmap) + heap kernel (`kmalloc`/`kfree`).
+3. **Stockage** : driver ATA PIO + FAT12 (prioritaire sur FAT32, image 1.44 Mo).
+4. **Appels système** : interface style `INT 21h` (ABI 32-bit protégée, définie explicitement).
+5. **Exécutables** : format binaire 32-bit simple + loader + retour shell.
+6. **Mémoire (B)** : pagination / mémoire virtuelle.
+7. **Multitâche** : PCB, scheduler round-robin, commutation de contexte.
+8. **Shell & DX** : commandes branchées sur le FS/processus, amélioration debug.
 
 ---
 
 ## Inspiré de MS-DOS
 
-- **Bootloader MBR 512 octets** → identique au concept de MS-DOS boot sector
-- **Mode protégé 32-bit** → passage depuis le mode réel comme DOS évolué
-- **Shell avec dispatch de commandes** → fidèle au `COMMAND.COM` de MS-DOS
-- **Drivers VGA + clavier** → équivalents des interruptions BIOS utilisées par DOS
-- **Pas de libc** → tout est réécrit from scratch comme dans MS-DOS original
+- **Bootloader MBR 512 octets** → similaire au boot sector DOS.
+- **Shell avec dispatch de commandes** → esprit `COMMAND.COM`.
+- **API cible style INT 21h** → compatibilité conceptuelle (pas binaire DOS 16-bit).
+- **Cible technique BOS** : noyau 32-bit protégé (contrairement aux programmes DOS réels en mode réel 16-bit).
+
+## Licence
+
+Voir [LICENSE](LICENSE).
